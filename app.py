@@ -20,6 +20,11 @@ from sklearn.model_selection import train_test_split
 import pandas as pd
 import numpy as np
 
+from bonatics_capex import (
+    BonaticsCapexEngine, BonaticsEstimateur, BonaticsConseiller,
+    CapexPlan, CapexItem, CapexCategorie
+)
+
 # Configuration du logging
 logging.basicConfig(
     level=logging.INFO,
@@ -160,7 +165,25 @@ class DatabaseManager:
                     FOREIGN KEY (project_id) REFERENCES projects (id)
                 )
             """)
-    
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS capex_items (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    nom TEXT NOT NULL,
+                    categorie TEXT,
+                    montant REAL,
+                    duree_amortissement INTEGER,
+                    date_acquisition TEXT,
+                    description TEXT,
+                    fournisseur TEXT,
+                    subventionne INTEGER DEFAULT 0,
+                    taux_subvention REAL DEFAULT 0.0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (project_id) REFERENCES projects (id)
+                )
+            """)
+
     def save_project(self, project: Project):
         """Sauvegarde un projet en base."""
         with sqlite3.connect(self.db_path) as conn:
@@ -190,6 +213,37 @@ class DatabaseManager:
                     team_members=json.loads(row[8])
                 )
         return None
+
+    def save_capex_item(self, project_id: str, item: 'CapexItem'):
+        """Sauvegarde un item CAPEX en base."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO capex_items
+                (id, project_id, nom, categorie, montant, duree_amortissement,
+                 date_acquisition, description, fournisseur, subventionne, taux_subvention)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                item.id, project_id, item.nom, item.categorie.value, item.montant,
+                item.duree_amortissement_annees, item.date_acquisition.isoformat(),
+                item.description, item.fournisseur, int(item.subventionne), item.taux_subvention
+            ))
+
+    def load_capex_items(self, project_id: str) -> list:
+        """Charge les items CAPEX d'un projet."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                "SELECT * FROM capex_items WHERE project_id = ? ORDER BY categorie", (project_id,)
+            )
+            items = []
+            for row in cursor.fetchall():
+                items.append(CapexItem(
+                    id=row[0], nom=row[2], categorie=CapexCategorie(row[3]),
+                    montant=row[4], duree_amortissement_annees=row[5],
+                    date_acquisition=datetime.fromisoformat(row[6]),
+                    description=row[7], fournisseur=row[8],
+                    subventionne=bool(row[9]), taux_subvention=row[10]
+                ))
+            return items
 
 
 class DelayPredictor:
@@ -379,6 +433,9 @@ class IDEPHIAgent:
         self.delay_predictor = DelayPredictor()
         self.notification_manager = NotificationManager()
         self.report_generator = ReportGenerator(self.db_manager)
+        self.capex_engine = BonaticsCapexEngine()
+        self.capex_estimateur = BonaticsEstimateur()
+        self.capex_conseiller = BonaticsConseiller(self.capex_engine)
         self.projects: Dict[str, Project] = {}
         
         logger.info("Agent IDEPHI initialisé avec succès")
@@ -553,6 +610,48 @@ class IDEPHIAgent:
         
         return report
 
+    def analyse_capex_projet(self, project_id: str, capex_items: List[CapexItem] = None,
+                             revenus_annuels: float = 0.0, couts_exploitation: float = 0.0) -> str:
+        """Analyse CAPEX complète d'un projet avec conseils IA Bonatics."""
+        project = self.get_project(project_id)
+        if not project:
+            return "Projet non trouvé"
+
+        # Charger les items CAPEX depuis la base si non fournis
+        if capex_items is None:
+            capex_items = self.db_manager.load_capex_items(project_id)
+
+        if not capex_items:
+            return "Aucun investissement CAPEX enregistré pour ce projet"
+
+        duree_analyse = max((project.end_date - project.start_date).days // 365, 1)
+
+        plan = CapexPlan(
+            project_id=project_id,
+            items=capex_items,
+            revenus_annuels_prevus=revenus_annuels if revenus_annuels > 0 else project.budget * 0.4,
+            couts_exploitation_annuels=couts_exploitation if couts_exploitation > 0 else project.budget * 0.15,
+            duree_analyse_annees=max(duree_analyse, 3)
+        )
+
+        # Générer le rapport CAPEX complet
+        rapport = self.capex_conseiller.generer_rapport_capex(plan)
+
+        # Estimation IA du budget optimal
+        estimation = self.capex_estimateur.estimer_budget_capex(
+            budget_total=project.budget,
+            secteur="energies_renouvelables",
+            duree_mois=(project.end_date - project.start_date).days // 30,
+            taille_equipe=len(project.team_members)
+        )
+
+        rapport += f"\n## Estimation IA Bonatics\n"
+        rapport += f"- **CAPEX optimal estimé**: {estimation['capex_estime']:,.2f} EUR\n"
+        rapport += f"- **Ratio CAPEX recommandé**: {estimation['ratio_capex']:.1%}\n"
+        rapport += f"- **Fiabilité de l'estimation**: {estimation['fiabilite']}\n"
+
+        return rapport
+
 
 # Interface CLI avec Click
 @click.group()
@@ -630,6 +729,17 @@ def predict_risks(project_id):
             click.echo(f"  - {rec}")
 
 
+@cli.command()
+@click.argument('project_id')
+@click.option('--revenus', type=float, default=0, help='Revenus annuels prévus')
+@click.option('--couts', type=float, default=0, help='Coûts exploitation annuels')
+def capex_analysis(project_id, revenus, couts):
+    """Analyse CAPEX complète avec conseils IA Bonatics."""
+    agent = IDEPHIAgent()
+    rapport = agent.analyse_capex_projet(project_id, revenus_annuels=revenus, couts_exploitation=couts)
+    click.echo(rapport)
+
+
 async def main():
     """Fonction principale pour démonstration."""
     # Initialisation de l'agent
@@ -679,7 +789,65 @@ async def main():
     
     # Démonstration des fonctionnalités
     agent.add_project(sample_project)
-    
+
+    # Démonstration du module CAPEX Bonatics
+    from bonatics_capex import CapexItem, CapexCategorie, CapexPlan
+
+    capex_items = [
+        CapexItem(
+            id="capex-001", nom="Panneaux solaires photovoltaïques",
+            categorie=CapexCategorie.EQUIPEMENT, montant=45000.0,
+            duree_amortissement_annees=10, date_acquisition=datetime.now(),
+            description="Installation de 50 panneaux solaires 400W",
+            fournisseur="SolarTech Mayotte", subventionne=True, taux_subvention=0.30
+        ),
+        CapexItem(
+            id="capex-002", nom="Système de stockage batteries",
+            categorie=CapexCategorie.EQUIPEMENT, montant=25000.0,
+            duree_amortissement_annees=7, date_acquisition=datetime.now(),
+            description="Batteries lithium-ion 50kWh",
+            fournisseur="EnergyStore", subventionne=True, taux_subvention=0.25
+        ),
+        CapexItem(
+            id="capex-003", nom="Logiciel de monitoring énergétique",
+            categorie=CapexCategorie.LOGICIEL, montant=8000.0,
+            duree_amortissement_annees=3, date_acquisition=datetime.now(),
+            description="Plateforme IoT de suivi en temps réel"
+        ),
+        CapexItem(
+            id="capex-004", nom="Formation techniciens maintenance",
+            categorie=CapexCategorie.FORMATION, montant=12000.0,
+            duree_amortissement_annees=2, date_acquisition=datetime.now(),
+            description="Formation certifiante énergies renouvelables"
+        ),
+        CapexItem(
+            id="capex-005", nom="Aménagement local technique",
+            categorie=CapexCategorie.AMENAGEMENT, montant=15000.0,
+            duree_amortissement_annees=10, date_acquisition=datetime.now(),
+            description="Construction et aménagement du local technique"
+        ),
+        CapexItem(
+            id="capex-006", nom="R&D optimisation rendement",
+            categorie=CapexCategorie.RECHERCHE_DEVELOPPEMENT, montant=20000.0,
+            duree_amortissement_annees=5, date_acquisition=datetime.now(),
+            description="Recherche sur l'optimisation du rendement en climat tropical"
+        ),
+    ]
+
+    # Sauvegarde des items CAPEX
+    for item in capex_items:
+        agent.db_manager.save_capex_item(sample_project.id, item)
+
+    # Analyse CAPEX
+    print("\n=== ANALYSE CAPEX BONATICS ===")
+    rapport_capex = agent.analyse_capex_projet(
+        sample_project.id,
+        capex_items=capex_items,
+        revenus_annuels=60000.0,
+        couts_exploitation=22000.0
+    )
+    print(rapport_capex)
+
     # Génération de rapport
     print("=== RAPPORT DE PROJET ===")
     report = agent.generate_comprehensive_report(sample_project.id)
